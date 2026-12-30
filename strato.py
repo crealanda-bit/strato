@@ -81,24 +81,40 @@ def gem(t):
     return {s: zonaal(get(gem_url(t, s))) for s in stappen(t, 384)}
 
 # ---- ECMWF ENS, 50 leden ----
-def ec_client():
-    from ecmwf.opendata import Client
-    return Client(source=os.environ.get("EC_BRON", "aws"))
+# Zelf per stukje downloaden: weigert een bron, dan meteen de volgende.
+EC_BRONNEN = (
+    "https://storage.googleapis.com/ecmwf-open-data",
+    "https://ai4edataeuwest.blob.core.windows.net/ecmwf",
+    "https://data.ecmwf.int/forecasts",
+    "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
+)
 
-VRAAG = dict(stream="enfo", type="pf", param="u", levtype="pl", levelist=10)
+def ec_pad(t, s):
+    d, h = time.strftime("%Y%m%d %H", time.gmtime(t)).split()
+    return f"/{d}/{h}z/ifs/0p25/enfo/{d}{h}0000-{s}h-enfo-ef"
 
-def ecmwf_nieuwste():
-    d = ec_client().latest(step=360, **VRAAG)  # alleen 00 en 12 UTC gaan zo ver
-    return int(d.replace(tzinfo=__import__("datetime").timezone.utc).timestamp())
+def ecmwf_nieuwste():  # alleen 00 en 12 UTC gaan tot 360 uur
+    return next(t for t in runs(12) if any(bestaat(b + ec_pad(t, 360) + ".index") for b in EC_BRONNEN))
+
+def ec_stap(t, s):
+    for basis in EC_BRONNEN:
+        try:
+            url = basis + ec_pad(t, s)
+            regels = [json.loads(x) for x in get(url + ".index").decode().splitlines()]
+            delen = [r for r in regels if r.get("param") == "u" and r.get("levelist") == "10" and r.get("type") == "pf"]
+            if len(delen) < 50: raise ValueError(f"maar {len(delen)} leden")
+            def haal(r):
+                return get(url + ".grib2", f"{r['_offset']}-{r['_offset'] + r['_length'] - 1}")
+            with ThreadPoolExecutor(4) as p:
+                uit = zonaal(b"".join(p.map(haal, delen)))
+            print("ecmwf stap", s, "via", basis.split("/")[2], flush=True)
+            return uit
+        except Exception as e:
+            print("ecmwf", s, basis.split("/")[2], "lukt niet:", e, flush=True)
+    raise RuntimeError(f"geen bron voor stap {s}")
 
 def ecmwf(t):
-    c, uit = ec_client(), {}
-    for s in stappen(t, 360):
-        with tempfile.NamedTemporaryFile() as f:
-            g = time.gmtime(t)
-            c.retrieve(date=time.strftime("%Y%m%d", g), time=g.tm_hour, step=s, target=f.name, **VRAAG)
-            uit[s] = zonaal(open(f.name, "rb").read())
-    return uit
+    return {s: ec_stap(t, s) for s in stappen(t, 360)}
 
 # ---- ICON (DWD): hoofdberekening, hoogste open niveau is 30 hPa ----
 def icon_url(t, veld, s, vlak=True):
